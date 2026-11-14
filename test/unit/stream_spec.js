@@ -14,14 +14,14 @@
  */
 /* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
-import { createImage } from "../../src/core/editor/pdf_images.js";
+import { AbortException, isNodeJS } from "../../src/shared/util.js";
 import {
   ChunkedStream,
   ChunkedStreamManager,
 } from "../../src/core/chunked_stream.js";
 import { Dict, Ref } from "../../src/core/primitives.js";
+import { createImage } from "../../src/core/editor/pdf_images.js";
 import { FlateStream } from "../../src/core/flate_stream.js";
-import { isNodeJS } from "../../src/shared/util.js";
 import { MissingDataException } from "../../src/core/core_utils.js";
 import { NetworkPdfManager } from "../../src/core/pdf_manager.js";
 import { PDFDataRangeTransport } from "../../src/display/api.js";
@@ -479,6 +479,32 @@ describe("stream", function () {
   });
 
   describe("ChunkedStreamManager", function () {
+    it("rejects pending and subsequent range requests with the abort reason", async function () {
+      const manager = new ChunkedStreamManager(
+        {
+          getRangeReader: () => ({ read: () => new Promise(() => {}) }),
+          cancelAllRequests() {},
+        },
+        {
+          length: 1024,
+          rangeChunkSize: 64,
+          disableAutoFetch: true,
+          msgHandler: null,
+        }
+      );
+      manager.requestAllChunks(true).catch(() => {});
+      const pending = manager.requestRange(128, 192);
+      const reason = new AbortException("Worker was terminated.");
+      manager.abort(reason);
+      await expectAsync(pending).toBeRejectedWith(reason);
+      await expectAsync(manager.requestRange(192, 256)).toBeRejectedWith(
+        reason
+      );
+      await expectAsync(
+        manager.requestRanges([{ begin: 256, end: 320 }])
+      ).toBeRejectedWith(reason);
+    });
+
     it("should align streamed range-reader chunks before storing them", async function () {
       const data = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
       const manager = new ChunkedStreamManager(
