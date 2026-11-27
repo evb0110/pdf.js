@@ -14,7 +14,11 @@
  */
 /* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
-import { AbortException, isNodeJS } from "../../src/shared/util.js";
+import {
+  AbortException,
+  FormatError,
+  isNodeJS,
+} from "../../src/shared/util.js";
 import {
   ChunkedStream,
   ChunkedStreamManager,
@@ -474,6 +478,86 @@ describe("stream", function () {
           gen: 1,
           uncompressed: true,
         })
+      );
+    });
+
+    it("should decode >2 GiB, >4 GiB, and >10 GiB XRef stream offsets", function () {
+      const encodeBigEndian = (value, width) => {
+        const bytes = new Uint8Array(width);
+        let remaining = BigInt(value);
+        for (let i = width - 1; i >= 0; i--) {
+          bytes[i] = Number(remaining & 0xffn);
+          remaining >>= 8n;
+        }
+        return bytes;
+      };
+
+      const cases = [
+        {
+          offsetFieldWidth: 4,
+          offsets: [0, 0x8000_0040, 0xffff_fffe],
+        },
+        {
+          offsetFieldWidth: 5,
+          offsets: [0, 0x01_0000_0040, 5_000_000_123],
+        },
+        {
+          offsetFieldWidth: 8,
+          offsets: [
+            0,
+            10_000_000_586,
+            12 * 1024 ** 3 + 1234,
+            Number.MAX_SAFE_INTEGER,
+          ],
+        },
+      ];
+
+      for (const { offsetFieldWidth, offsets } of cases) {
+        const rowWidth = 1 + offsetFieldWidth + 2;
+        const data = new Uint8Array(offsets.length * rowWidth);
+        for (let i = 0; i < offsets.length; i++) {
+          const rowStart = i * rowWidth;
+          data[rowStart] = i === 0 ? 0 : 1;
+          data.set(encodeBigEndian(offsets[i], offsetFieldWidth), rowStart + 1);
+          data.set(
+            encodeBigEndian(i === 0 ? 65535 : 0, 2),
+            rowStart + 1 + offsetFieldWidth
+          );
+        }
+        const dict = new Dict();
+        dict.set("W", [1, offsetFieldWidth, 2]);
+        dict.set("Size", offsets.length);
+        const stream = new Stream(data, 0, data.length, dict);
+        const xref = new XRef(stream, null);
+
+        xref.processXRefStream(stream);
+
+        expect(xref.getEntry(0)).toBeNull();
+        for (let i = 1; i < offsets.length; i++) {
+          expect(xref.getEntry(i)).toEqual(
+            jasmine.objectContaining({
+              offset: offsets[i],
+              gen: 0,
+              uncompressed: true,
+            })
+          );
+        }
+      }
+    });
+
+    it("should reject XRef stream offsets exceeding Number.MAX_SAFE_INTEGER", function () {
+      const data = new Uint8Array([
+        1, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      ]);
+      const dict = new Dict();
+      dict.set("W", [1, 8, 2]);
+      dict.set("Size", 1);
+      const stream = new Stream(data, 0, data.length, dict);
+      const xref = new XRef(stream, null);
+
+      expect(() => xref.processXRefStream(stream)).toThrowError(
+        FormatError,
+        /Invalid XRef entry offset/
       );
     });
   });

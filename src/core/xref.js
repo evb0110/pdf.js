@@ -392,7 +392,10 @@ class XRef {
           if (offsetByte === -1) {
             throw new FormatError("Invalid XRef byteWidths 'offset'.");
           }
-          offset = (offset << 8) | offsetByte;
+          offset = offset * 256 + offsetByte;
+          if (!Number.isSafeInteger(offset)) {
+            throw new FormatError(`Invalid XRef entry offset: ${offset}`);
+          }
         }
         for (let j = 0; j < generationFieldWidth; ++j) {
           const generationByte = stream.getByte();

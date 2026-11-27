@@ -14,3 +14,7 @@ read-only render resources. PDF.js does not edit or save those annotations.
 
 EVB Viewer can render offscreen display rasters without animation callbacks,
 preserving display content while the browser tab is hidden.
+
+EVB Viewer decodes PDF 1.5+ cross-reference stream offsets above 32 bits
+using safe integer arithmetic so range-backed >2 GiB, >4 GiB, and >10 GiB
+PDFs open without offset truncation.
