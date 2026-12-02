@@ -769,17 +769,24 @@ class Page {
     task,
     includeMarkedContent,
     disableNormalization,
+    textBox = "view",
+    applyActualText = false,
     sink,
     intersector = null,
   }) {
     const contentStreamPromise = this.getContentStream();
     const resourcesPromise = this.loadResources(RESOURCES_KEYS_TEXT_CONTENT);
     const langPromise = this.pdfManager.ensureCatalog("lang");
+    const viewBoxPromise =
+      textBox === "media"
+        ? this.pdfManager.ensure(this, "mediaBox")
+        : this.pdfManager.ensure(this, "view");
 
-    const [contentStream, , lang] = await Promise.all([
+    const [contentStream, , lang, viewBox] = await Promise.all([
       contentStreamPromise,
       resourcesPromise,
       langPromise,
+      viewBoxPromise,
     ]);
     const resources = await this.#getMergedResources(
       contentStream.dict,
@@ -794,8 +801,9 @@ class Page {
       resources,
       includeMarkedContent,
       disableNormalization,
+      applyActualText,
       sink,
-      viewBox: this.view,
+      viewBox,
       lang,
       intersector,
     });

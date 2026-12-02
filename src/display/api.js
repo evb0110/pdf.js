@@ -1153,6 +1153,14 @@ class PDFDocumentProxy {
  *   content items in the items array of TextContent. The default is `false`.
  * @property {boolean} [disableNormalization] - When true the text is *not*
  *   normalized in the worker-thread. The default is `false`.
+ * @property {"view" | "media"} [textBox] - Which page box filters emitted text
+ *   glyphs for this request: `"view"` (effective CropBox intersected with
+ *   MediaBox, the default) or `"media"` (the page's resolved inherited
+ *   MediaBox). Does not alter `page.view`, viewport, or concurrent requests.
+ * @property {boolean} [applyActualText] - When true, honor marked-content
+ *   `/ActualText` replacements (inline or named `/Properties` dictionaries)
+ *   for this request only, emitting replacement text once per admitted span
+ *   and suppressing covered glyph text. The default is `false`.
  */
 
 /**
@@ -1165,6 +1173,9 @@ class PDFDocumentProxy {
  * @property {Object<string, TextStyle>} styles - {@link TextStyle} objects,
  *   indexed by font name.
  * @property {string | null} lang - The document /Lang attribute.
+ * @property {boolean} [hasUnsupportedActualText] - Set to `true` only when
+ *   `applyActualText` is enabled and the interpreter encounters an
+ *   `/ActualText` replacement it cannot associate with a source glyph span.
  */
 
 /**
@@ -1179,6 +1190,8 @@ class PDFDocumentProxy {
  * @property {string} fontName - Font name used by PDF.js for converted font.
  * @property {boolean} hasEOL - Indicating if the text content is followed by a
  *   line-break.
+ * @property {boolean} [actualText] - Set to `true` only when `applyActualText`
+ *   is enabled and this item was emitted from an `/ActualText` replacement.
  */
 
 /**
@@ -1884,7 +1897,14 @@ class PDFPageProxy {
   streamTextContent({
     includeMarkedContent = false,
     disableNormalization = false,
+    textBox = "view",
+    applyActualText = false,
   } = {}) {
+    if (textBox !== "view" && textBox !== "media") {
+      throw new TypeError(
+        `Invalid textBox parameter: expected "view" or "media".`
+      );
+    }
     const TEXT_CONTENT_CHUNK_SIZE = 100;
 
     return this._transport.messageHandler.sendWithStream(
@@ -1894,6 +1914,8 @@ class PDFPageProxy {
         pageIndex: this._pageIndex,
         includeMarkedContent: includeMarkedContent === true,
         disableNormalization: disableNormalization === true,
+        textBox,
+        applyActualText: applyActualText === true,
       },
       {
         highWaterMark: TEXT_CONTENT_CHUNK_SIZE,
@@ -1913,6 +1935,15 @@ class PDFPageProxy {
    *   {@link TextContent} object that represents the page's text content.
    */
   async getTextContent(params = {}) {
+    if (
+      params.textBox !== undefined &&
+      params.textBox !== "view" &&
+      params.textBox !== "media"
+    ) {
+      throw new TypeError(
+        `Invalid textBox parameter: expected "view" or "media".`
+      );
+    }
     if (this._transport._htmlForXfa) {
       // TODO: We need to revisit this once the XFA foreground patch lands and
       // only do this for non-foreground XFA.
@@ -1930,6 +1961,9 @@ class PDFPageProxy {
       textContent.lang ??= value.lang;
       Object.assign(textContent.styles, value.styles);
       textContent.items.push(...value.items);
+      if (value.hasUnsupportedActualText) {
+        textContent.hasUnsupportedActualText = true;
+      }
     }
     return textContent;
   }

@@ -1116,7 +1116,14 @@ class WorkerMessageHandler {
     handler.on(
       "GetTextContent",
       function (
-        { pageId, pageIndex, includeMarkedContent, disableNormalization },
+        {
+          pageId,
+          pageIndex,
+          includeMarkedContent,
+          disableNormalization,
+          textBox,
+          applyActualText,
+        },
         sink
       ) {
         pdfManager.getPage(pageId).then(function (page) {
@@ -1133,6 +1140,8 @@ class WorkerMessageHandler {
               sink,
               includeMarkedContent,
               disableNormalization,
+              textBox,
+              applyActualText,
             })
             .then(
               () => {

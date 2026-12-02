@@ -2406,6 +2406,8 @@ class PartialEvaluator {
     viewBox,
     lang = null,
     disableNormalization = false,
+    applyActualText = false,
+    parentActualTextScope = null,
     keepWhiteSpace = false,
     prevRefs = null,
     intersector = null,
@@ -2436,6 +2438,94 @@ class PartialEvaluator {
 
     let markedContentLevel = 0;
     let textMarkedContentLevel = null;
+    const actualTextStack = [];
+    let textActualTextLevel = null;
+    const ACTUAL_TEXT_NEEDS_ASYNC = Symbol("ACTUAL_TEXT_NEEDS_ASYNC");
+
+    function getActiveActualTextScope() {
+      if (parentActualTextScope) {
+        return parentActualTextScope;
+      }
+      for (const frame of actualTextStack) {
+        if (frame !== null) {
+          return frame;
+        }
+      }
+      return null;
+    }
+
+    function decodeActualTextValue(raw) {
+      if (typeof raw !== "string") {
+        return { unsupported: true };
+      }
+      return {
+        unsupported: false,
+        text: stringToPDFString(raw),
+      };
+    }
+
+    function resolveActualTextSync(propsArg) {
+      let propsDict = null;
+      if (propsArg instanceof Dict) {
+        propsDict = propsArg;
+      } else if (propsArg instanceof Name) {
+        const propertiesRaw = resources.getRaw("Properties");
+        if (propertiesRaw === undefined) {
+          return null;
+        }
+        if (propertiesRaw instanceof Ref) {
+          return ACTUAL_TEXT_NEEDS_ASYNC;
+        }
+        if (!(propertiesRaw instanceof Dict)) {
+          return null;
+        }
+        const entryRaw = propertiesRaw.getRaw(propsArg.name);
+        if (entryRaw === undefined) {
+          return null;
+        }
+        if (entryRaw instanceof Ref) {
+          return ACTUAL_TEXT_NEEDS_ASYNC;
+        }
+        if (!(entryRaw instanceof Dict)) {
+          return null;
+        }
+        propsDict = entryRaw;
+      } else {
+        return null;
+      }
+      if (!propsDict.has("ActualText")) {
+        return null;
+      }
+      const rawActualText = propsDict.getRaw("ActualText");
+      if (rawActualText instanceof Ref) {
+        return ACTUAL_TEXT_NEEDS_ASYNC;
+      }
+      return decodeActualTextValue(rawActualText);
+    }
+
+    async function resolveActualTextAsync(propsArg) {
+      let propsDict = null;
+      if (propsArg instanceof Dict) {
+        propsDict = propsArg;
+      } else if (propsArg instanceof Name) {
+        const properties = await resources.getAsync("Properties");
+        if (!(properties instanceof Dict)) {
+          return null;
+        }
+        const entry = await properties.getAsync(propsArg.name);
+        if (!(entry instanceof Dict)) {
+          return null;
+        }
+        propsDict = entry;
+      } else {
+        return null;
+      }
+      if (!propsDict.has("ActualText")) {
+        return null;
+      }
+      const rawActualText = await propsDict.getAsync("ActualText");
+      return decodeActualTextValue(rawActualText);
+    }
 
     const textContent = {
       items: [],
@@ -2461,6 +2551,7 @@ class PartialEvaluator {
       transform: null,
       fontName: null,
       hasEOL: false,
+      isActualText: false,
     };
 
     // Use a circular buffer (length === 2) to save the last chars in the
@@ -2654,6 +2745,7 @@ class PartialEvaluator {
       textContentItem.spaceInFlowMin = fontSize * SPACE_IN_FLOW_MIN_FACTOR;
       textContentItem.spaceInFlowMax = fontSize * SPACE_IN_FLOW_MAX_FACTOR;
       textContentItem.hasEOL = false;
+      textContentItem.isActualText = false;
 
       textContentItem.initialized = true;
       return textContentItem;
@@ -2691,6 +2783,19 @@ class PartialEvaluator {
       let text = textChunk.str.join("");
       if (!disableNormalization) {
         text = normalizeUnicode(text);
+      }
+      if (textChunk.isActualText) {
+        const dir = textChunk.vertical ? "ttb" : bidi(text, -1, false).dir;
+        return {
+          str: text,
+          dir,
+          width: Math.abs(textChunk.totalWidth),
+          height: Math.abs(textChunk.totalHeight),
+          transform: textChunk.transform,
+          fontName: textChunk.fontName,
+          hasEOL: textChunk.hasEOL,
+          actualText: true,
+        };
       }
       const bidiResult = bidi(text, -1, textChunk.vertical);
       return {
@@ -2999,6 +3104,147 @@ class PartialEvaluator {
         return;
       }
 
+      const activeActualText = applyActualText
+        ? getActiveActualTextScope()
+        : null;
+      if (activeActualText) {
+        const glyphs = font.charsToGlyphs(chars);
+        const scale = textState.fontMatrix[0] * textState.fontSize;
+
+        for (let i = 0, ii = glyphs.length; i < ii; i++) {
+          const glyph = glyphs[i];
+          const { category, originalCharCode } = glyph;
+
+          if (category.isInvisibleFormatMark) {
+            continue;
+          }
+          activeActualText.sawAnyGlyph = true;
+
+          let charSpacing = baseCharSpacing + (i + 1 === ii ? extraSpacing : 0);
+
+          let glyphWidth = glyph.width;
+          if (font.vertical) {
+            glyphWidth = glyph.vmetric ? glyph.vmetric[0] : -glyphWidth;
+          }
+          let scaledDim = glyphWidth * scale;
+
+          if (originalCharCode === 0x20) {
+            charSpacing += textState.wordSpacing;
+          }
+
+          if (activeActualText.text.length === 0) {
+            if (!font.vertical) {
+              textState.translateTextMatrix(
+                (scaledDim + charSpacing) * textState.textHScale,
+                0
+              );
+            } else {
+              textState.translateTextMatrix(0, scaledDim - charSpacing);
+            }
+            continue;
+          }
+
+          if (!activeActualText.emitted) {
+            if (
+              !category.isZeroWidthDiacritic &&
+              !compareWithLastPosition(scaledDim)
+            ) {
+              if (!font.vertical) {
+                textState.translateTextMatrix(
+                  (scaledDim + charSpacing) * textState.textHScale,
+                  0
+                );
+              } else {
+                textState.translateTextMatrix(0, scaledDim - charSpacing);
+              }
+              continue;
+            }
+
+            if (shouldAddWhitepsace()) {
+              resetLastChars();
+              pushWhitespace({
+                transform: getCurrentTextTransform(),
+                fontName: textState.loadedName,
+              });
+            }
+
+            const textChunk = ensureTextContentItem();
+            textChunk.isActualText = true;
+            textChunk.str.push(activeActualText.text);
+            activeActualText.emitted = true;
+
+            const lastChar = activeActualText.text.at(-1);
+            if (lastChar && !/\s/u.test(lastChar)) {
+              saveLastChar(lastChar);
+            } else {
+              resetLastChars();
+            }
+
+            if (category.isZeroWidthDiacritic) {
+              scaledDim = 0;
+            }
+            if (!font.vertical) {
+              const hDim = scaledDim * textState.textHScale;
+              textState.translateTextMatrix(hDim, 0);
+              textChunk.width += hDim;
+            } else {
+              textState.translateTextMatrix(0, scaledDim);
+              textChunk.height += Math.abs(scaledDim);
+            }
+
+            if (scaledDim) {
+              textChunk.prevTransform = getCurrentTextTransform();
+              textChunk.prevTextRise = textState.textRise;
+            }
+
+            if (charSpacing) {
+              if (!font.vertical) {
+                textState.translateTextMatrix(
+                  charSpacing * textState.textHScale,
+                  0
+                );
+              } else {
+                textState.translateTextMatrix(0, -charSpacing);
+              }
+            }
+            continue;
+          }
+
+          if (category.isZeroWidthDiacritic) {
+            scaledDim = 0;
+          }
+          if (!font.vertical) {
+            const hDim = scaledDim * textState.textHScale;
+            textState.translateTextMatrix(hDim, 0);
+            if (textContentItem.initialized && textContentItem.isActualText) {
+              textContentItem.width += hDim;
+            }
+          } else {
+            textState.translateTextMatrix(0, scaledDim);
+            if (textContentItem.initialized && textContentItem.isActualText) {
+              textContentItem.height += Math.abs(scaledDim);
+            }
+          }
+
+          if (scaledDim) {
+            textContentItem.prevTransform = getCurrentTextTransform();
+            textContentItem.prevTextRise = textState.textRise;
+          }
+
+          if (charSpacing) {
+            if (!font.vertical) {
+              textState.translateTextMatrix(
+                charSpacing * textState.textHScale,
+                0
+              );
+            } else {
+              textState.translateTextMatrix(0, -charSpacing);
+            }
+          }
+        }
+        return;
+      }
+
       const glyphs = font.charsToGlyphs(chars);
       const scale = textState.fontMatrix[0] * textState.fontSize;
 
@@ -3185,7 +3431,27 @@ class PartialEvaluator {
 
       textContent.items.push(runBidiTransform(textContentItem));
       textContentItem.initialized = false;
+      textContentItem.isActualText = false;
       textContentItem.str.length = 0;
+    }
+
+    function closeActualTextFrame(frame) {
+      if (!frame) {
+        return;
+      }
+      flushTextContentItem();
+      if (!frame.sawAnyGlyph && frame.text.length > 0) {
+        textContent.hasUnsupportedActualText = true;
+      }
+    }
+
+    function closePendingActualTextFrames(level = 0) {
+      if (!applyActualText || actualTextStack.length <= level) {
+        return;
+      }
+      while (actualTextStack.length > level) {
+        closeActualTextFrame(actualTextStack.pop());
+      }
     }
 
     function closePendingMarkedContentItems(level = 0) {
@@ -3203,7 +3469,7 @@ class PartialEvaluator {
 
     function enqueueChunk(batch = false) {
       const length = textContent.items.length;
-      if (length === 0) {
+      if (length === 0 && !textContent.hasUnsupportedActualText) {
         return;
       }
       if (batch && length < TEXT_CHUNK_BATCH_SIZE) {
@@ -3212,6 +3478,7 @@ class PartialEvaluator {
       sink.enqueue(textContent, length);
       textContent.items = [];
       textContent.styles = Object.create(null);
+      delete textContent.hasUnsupportedActualText;
     }
 
     const timeSlotManager = new TimeSlotManager();
@@ -3323,8 +3590,13 @@ class PartialEvaluator {
             textState.textMatrix = IDENTITY_MATRIX.slice();
             textState.textLineMatrix = IDENTITY_MATRIX.slice();
             textMarkedContentLevel = markedContentLevel;
+            textActualTextLevel = actualTextStack.length;
             break;
           case OPS.endText:
+            if (textActualTextLevel !== null) {
+              closePendingActualTextFrames(textActualTextLevel);
+              textActualTextLevel = null;
+            }
             if (textMarkedContentLevel !== null) {
               closePendingMarkedContentItems(textMarkedContentLevel);
               textMarkedContentLevel = null;
@@ -3474,6 +3746,9 @@ class PartialEvaluator {
                 // XObject.
                 enqueueChunk();
                 const sinkWrapper = textSinkWrapper(sink);
+                const activeScope = applyActualText
+                  ? getActiveActualTextScope()
+                  : null;
 
                 self
                   .getTextContent({
@@ -3490,11 +3765,13 @@ class PartialEvaluator {
                     viewBox,
                     lang,
                     disableNormalization,
+                    applyActualText,
+                    parentActualTextScope: activeScope,
                     keepWhiteSpace,
                     prevRefs: seenRefs,
                   })
                   .then(function () {
-                    if (!sinkWrapper.enqueueInvoked) {
+                    if (!sinkWrapper.enqueueInvoked && !activeScope) {
                       emptyXObjectCache.set(name, dict.objId, true);
                     }
                     resolveXObject();
@@ -3570,7 +3847,13 @@ class PartialEvaluator {
             );
             return;
           case OPS.beginMarkedContent:
-            flushTextContentItem();
+            if (
+              !applyActualText ||
+              includeMarkedContent ||
+              !getActiveActualTextScope()
+            ) {
+              flushTextContentItem();
+            }
             if (includeMarkedContent) {
               markedContentLevel++;
 
@@ -3579,24 +3862,95 @@ class PartialEvaluator {
                 tag: args[0] instanceof Name ? args[0].name : null,
               });
             }
-            break;
-          case OPS.beginMarkedContentProps:
-            flushTextContentItem();
-            if (includeMarkedContent) {
-              markedContentLevel++;
-
-              const mcid = args[1] instanceof Dict ? args[1].get("MCID") : null;
-              textContent.items.push({
-                type: "beginMarkedContentProps",
-                id: Number.isInteger(mcid)
-                  ? `${self.idFactory.getPageObjId()}_mc${mcid}`
-                  : null,
-                tag: args[0] instanceof Name ? args[0].name : null,
-              });
+            if (applyActualText) {
+              actualTextStack.push(null);
             }
             break;
-          case OPS.endMarkedContent:
-            flushTextContentItem();
+          case OPS.beginMarkedContentProps: {
+            const propsArg = args[1];
+            const tagName = args[0] instanceof Name ? args[0].name : null;
+            const handleBeginMarkedContentProps = actualTextResolution => {
+              if (
+                !applyActualText ||
+                includeMarkedContent ||
+                !getActiveActualTextScope()
+              ) {
+                flushTextContentItem();
+              }
+              if (includeMarkedContent) {
+                markedContentLevel++;
+
+                const mcid =
+                  propsArg instanceof Dict ? propsArg.get("MCID") : null;
+                textContent.items.push({
+                  type: "beginMarkedContentProps",
+                  id: Number.isInteger(mcid)
+                    ? `${self.idFactory.getPageObjId()}_mc${mcid}`
+                    : null,
+                  tag: tagName,
+                });
+              }
+              if (applyActualText) {
+                if (getActiveActualTextScope()) {
+                  actualTextStack.push(null);
+                } else if (actualTextResolution?.unsupported) {
+                  textContent.hasUnsupportedActualText = true;
+                  actualTextStack.push(null);
+                } else if (actualTextResolution) {
+                  actualTextStack.push({
+                    text: actualTextResolution.text,
+                    emitted: false,
+                    sawAnyGlyph: false,
+                  });
+                } else {
+                  actualTextStack.push(null);
+                }
+              }
+            };
+
+            if (applyActualText && !getActiveActualTextScope()) {
+              const resolved = resolveActualTextSync(propsArg);
+              if (resolved === ACTUAL_TEXT_NEEDS_ASYNC) {
+                next(
+                  resolveActualTextAsync(propsArg).then(
+                    handleBeginMarkedContentProps,
+                    reason => {
+                      if (reason instanceof AbortException) {
+                        return;
+                      }
+                      if (self.options.ignoreErrors) {
+                        warn(
+                          `getTextContent - ignoring ActualText properties: "${reason}".`
+                        );
+                        handleBeginMarkedContentProps({ unsupported: true });
+                        return;
+                      }
+                      throw reason;
+                    }
+                  )
+                );
+                return;
+              }
+              handleBeginMarkedContentProps(resolved);
+            } else {
+              handleBeginMarkedContentProps(null);
+            }
+            break;
+          }
+          case OPS.endMarkedContent: {
+            const closingFrame =
+              applyActualText && actualTextStack.length > 0
+                ? actualTextStack.pop()
+                : null;
+            if (closingFrame) {
+              closeActualTextFrame(closingFrame);
+            } else if (
+              !applyActualText ||
+              includeMarkedContent ||
+              !getActiveActualTextScope()
+            ) {
+              flushTextContentItem();
+            }
             if (includeMarkedContent) {
               if (markedContentLevel === 0) {
                 // Ignore unmatched EMC operators (issue 15629).
@@ -3609,6 +3963,7 @@ class PartialEvaluator {
               });
             }
             break;
+          }
         } // switch
         if (textContent.items.length >= sink.desiredSize) {
           // Wait for ready, if we reach highWaterMark.
@@ -3620,6 +3975,7 @@ class PartialEvaluator {
         next(deferred);
         return;
       }
+      closePendingActualTextFrames();
       flushTextContentItem();
       closePendingMarkedContentItems();
       enqueueChunk();
@@ -3635,6 +3991,7 @@ class PartialEvaluator {
             `task: "${reason}".`
         );
 
+        closePendingActualTextFrames();
         flushTextContentItem();
         closePendingMarkedContentItems();
         enqueueChunk();

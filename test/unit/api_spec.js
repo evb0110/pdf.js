@@ -10037,5 +10037,310 @@ small scripts as well as for`);
         await loadingTask.destroy();
       });
     });
+
+    describe("getTextContent textBox and applyActualText", function () {
+      function buildSyntheticPdf({
+        pagesExtra = "",
+        pageExtra = "",
+        content = "",
+        resourcesExtra = "",
+        extraObjects = [],
+      }) {
+        const objects = [
+          "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+          `2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 ${pagesExtra} >>\nendobj\n`,
+          `3 0 obj\n<< /Type /Page /Parent 2 0 R ${pageExtra} /Resources << /Font << /F1 5 0 R >> ${resourcesExtra} >> /Contents 4 0 R >>\nendobj\n`,
+          `4 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`,
+          "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+          ...extraObjects,
+        ];
+        let pdf = "%PDF-1.5\n";
+        const offsets = [0];
+        for (const obj of objects) {
+          offsets.push(pdf.length);
+          pdf += obj;
+        }
+        const xrefOffset = pdf.length;
+        pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+        for (let i = 1; i < offsets.length; i++) {
+          pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+        }
+        pdf += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+        return stringToBytes(pdf);
+      }
+
+      it("supports concurrent view and media textBox reads without mutating page.view", async function () {
+        const data = buildSyntheticPdf({
+          pagesExtra: "/MediaBox 6 0 R /CropBox 7 0 R",
+          content:
+            "BT /F1 12 Tf 15 760 Td (HIDDEN NATIVE) Tj 135 -360 Td (VISIBLE) Tj ET",
+          extraObjects: [
+            "6 0 obj\n[0 0 600 800]\nendobj\n",
+            "7 0 obj\n[100 100 500 700]\nendobj\n",
+          ],
+        });
+        const loadingTask = getDocument({ data });
+        const pdfDoc = await loadingTask.promise;
+        const page = await pdfDoc.getPage(1);
+        const viewBefore = page.view.slice();
+        const viewportBefore = page.getViewport({ scale: 1 });
+
+        const [defaultRes, viewRes, mediaRes] = await Promise.all([
+          page.getTextContent(),
+          page.getTextContent({ textBox: "view" }),
+          page.getTextContent({ textBox: "media" }),
+        ]);
+
+        expect(mergeText(defaultRes.items)).toEqual("VISIBLE");
+        expect(mergeText(viewRes.items)).toEqual("VISIBLE");
+        expect(mergeText(mediaRes.items)).toEqual("HIDDEN NATIVE\nVISIBLE");
+        expect(page.view).toEqual(viewBefore);
+        const viewportAfter = page.getViewport({ scale: 1 });
+        expect(viewportAfter.width).toEqual(viewportBefore.width);
+        expect(viewportAfter.height).toEqual(viewportBefore.height);
+        expect(() => page.streamTextContent({ textBox: "crop" })).toThrowError(
+          TypeError
+        );
+        await expectAsync(
+          page.getTextContent({ textBox: "crop" })
+        ).toBeRejectedWithError(TypeError);
+
+        await loadingTask.destroy();
+      });
+
+      it("handles disjoint CropBox, out-of-MediaBox text, empty pages, and nested Form XObjects", async function () {
+        // 1. Disjoint CropBox falls back to MediaBox in both modes;
+        // out-of-MediaBox text stays excluded.
+        const disjointData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /CropBox [700 700 800 800]",
+          content:
+            "BT /F1 12 Tf 20 750 Td (INSIDE MEDIA) Tj 650 0 Td (OUTSIDE MEDIA) Tj ET",
+        });
+        let loadingTask = getDocument({ data: disjointData });
+        let pdfDoc = await loadingTask.promise;
+        let page = await pdfDoc.getPage(1);
+        expect(mergeText((await page.getTextContent()).items)).toEqual(
+          "INSIDE MEDIA"
+        );
+        expect(
+          mergeText((await page.getTextContent({ textBox: "media" })).items)
+        ).toEqual("INSIDE MEDIA");
+        await loadingTask.destroy();
+
+        // 2. Empty page in both modes.
+        const emptyData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /CropBox [100 100 500 700]",
+          content: "",
+        });
+        loadingTask = getDocument({ data: emptyData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        expect((await page.getTextContent()).items).toEqual([]);
+        expect((await page.getTextContent({ textBox: "media" })).items).toEqual(
+          []
+        );
+        await loadingTask.destroy();
+
+        // 3. Nested Form XObject outside CropBox is recovered in media mode.
+        const formStream = "BT /F1 12 Tf 15 760 Td (FORM HIDDEN) Tj ET";
+        const formData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /CropBox [100 100 500 700]",
+          resourcesExtra: "/XObject << /Fm1 6 0 R >>",
+          content: "/Fm1 Do",
+          extraObjects: [
+            `6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /Font << /F1 5 0 R >> >> /Length ${formStream.length} >>\nstream\n${formStream}\nendstream\nendobj\n`,
+          ],
+        });
+        loadingTask = getDocument({ data: formData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        expect(mergeText((await page.getTextContent()).items)).toEqual("");
+        expect(
+          mergeText((await page.getTextContent({ textBox: "media" })).items)
+        ).toEqual("FORM HIDDEN");
+        await loadingTask.destroy();
+      });
+
+      it("supports opt-in applyActualText for inline, named, nested, empty, ligature, Form, bidi, and partial-crop spans", async function () {
+        // Inline and named Properties (indirect ref), default unchanged.
+        const inlineAndNamed = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          resourcesExtra: "/Properties << /MC0 6 0 R >>",
+          content:
+            "BT /F1 12 Tf 50 700 Td /Span << /ActualText (LOGICAL REPLACEMENT) >> BDC (PAINTED GLYPHS) Tj EMC 0 -20 Td /Span /MC0 BDC (RAW) Tj EMC ET",
+          extraObjects: ["6 0 obj\n<< /ActualText (NAMED PROP) >>\nendobj\n"],
+        });
+        let loadingTask = getDocument({ data: inlineAndNamed });
+        let pdfDoc = await loadingTask.promise;
+        let page = await pdfDoc.getPage(1);
+
+        const defaultContent = await page.getTextContent({
+          includeMarkedContent: true,
+        });
+        const defaultText = defaultContent.items
+          .filter(item => "str" in item)
+          .map(item => item.str)
+          .join("");
+        expect(defaultText).toContain("PAINTED GLYPHS");
+        expect(defaultText).toContain("RAW");
+        expect(defaultText).not.toContain("LOGICAL REPLACEMENT");
+        expect(defaultContent.hasUnsupportedActualText).toBeUndefined();
+
+        const semanticContent = await page.getTextContent({
+          applyActualText: true,
+        });
+        expect(mergeText(semanticContent.items)).toEqual(
+          "LOGICAL REPLACEMENT\nNAMED PROP"
+        );
+        expect(
+          semanticContent.items.some(item => "str" in item && item.actualText)
+        ).toBeTrue();
+        expect(semanticContent.hasUnsupportedActualText).toBeUndefined();
+        await loadingTask.destroy();
+
+        // Nested ActualText + BMC + empty + identical + ligature.
+        const complexData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          content: [
+            "BT /F1 12 Tf 50 700 Td",
+            "/Span << /ActualText (OUTER) >> BDC (a) Tj /Artifact BMC (x) Tj EMC /Span << /ActualText (INNER) >> BDC (b) Tj EMC (c) Tj EMC",
+            "0 -20 Td (o) Tj /Span << /ActualText (ffi) >> BDC (X) Tj EMC (ce) Tj",
+            "0 -20 Td /Span << /ActualText () >> BDC (DROPPED) Tj EMC",
+            "0 -20 Td /Span << /ActualText (SAME) >> BDC (SAME) Tj EMC",
+            "ET",
+          ].join(" "),
+        });
+        loadingTask = getDocument({ data: complexData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const complexRes = await page.getTextContent({ applyActualText: true });
+        expect(mergeText(complexRes.items)).toEqual("OUTER\noffice\nSAME");
+        expect(complexRes.hasUnsupportedActualText).toBeUndefined();
+        await loadingTask.destroy();
+
+        // Nested Form inside ActualText and ActualText inside Form.
+        const formStream =
+          "BT /F1 12 Tf 50 700 Td (FORM GLYPHS) Tj 0 -20 Td /Span << /ActualText (IN FORM) >> BDC (ORIG) Tj EMC ET";
+        const formWrapData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          resourcesExtra: "/XObject << /Fm1 6 0 R >>",
+          content: "/Span << /ActualText (WRAPPED FORM) >> BDC /Fm1 Do EMC",
+          extraObjects: [
+            `6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /Font << /F1 5 0 R >> >> /Length ${formStream.length} >>\nstream\n${formStream}\nendstream\nendobj\n`,
+          ],
+        });
+        loadingTask = getDocument({ data: formWrapData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        expect(
+          mergeText(
+            (await page.getTextContent({ applyActualText: true })).items
+          )
+        ).toEqual("WRAPPED FORM");
+        await loadingTask.destroy();
+
+        // Mixed Bidi ActualText stays in logical Unicode order.
+        const bidiData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          content:
+            "BT /F1 12 Tf 50 700 Td /Span << /ActualText <FEFF00480065006C006C006F002005E905DC05D505DD> >> BDC (PAINTED) Tj EMC ET",
+        });
+        loadingTask = getDocument({ data: bidiData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const bidiRes = await page.getTextContent({ applyActualText: true });
+        expect(mergeText(bidiRes.items)).toEqual(
+          "Hello \u05E9\u05DC\u05D5\u05DD"
+        );
+        await loadingTask.destroy();
+
+        // Partial-crop and fully-cropped ActualText spans.
+        const cropAtData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /CropBox [100 100 500 700]",
+          content: [
+            "BT /F1 12 Tf",
+            "15 760 Td /Span << /ActualText (CROPPED ONLY) >> BDC (OUT) Tj EMC",
+            "75 -360 Td /Span << /ActualText (PARTIAL) >> BDC (ABCDEFGH) Tj EMC",
+            "ET",
+          ].join(" "),
+        });
+        loadingTask = getDocument({ data: cropAtData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const cropViewRes = await page.getTextContent({
+          textBox: "view",
+          applyActualText: true,
+        });
+        expect(mergeText(cropViewRes.items)).toEqual("PARTIAL");
+        expect(cropViewRes.hasUnsupportedActualText).toBeUndefined();
+        const cropMediaRes = await page.getTextContent({
+          textBox: "media",
+          applyActualText: true,
+        });
+        expect(mergeText(cropMediaRes.items)).toEqual("CROPPED ONLY\nPARTIAL");
+        expect(cropMediaRes.hasUnsupportedActualText).toBeUndefined();
+        await loadingTask.destroy();
+
+        // Unassociated non-empty ActualText sets hasUnsupportedActualText.
+        const noGlyphAtData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          content:
+            "/Span << /ActualText (VECTOR LOGO) >> BDC 0 0 10 10 re f EMC",
+        });
+        loadingTask = getDocument({ data: noGlyphAtData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const unsupportedRes = await page.getTextContent({
+          applyActualText: true,
+        });
+        expect(unsupportedRes.items).toEqual([]);
+        expect(unsupportedRes.hasUnsupportedActualText).toBeTrue();
+        await loadingTask.destroy();
+      });
+
+      it("aborts streamTextContent cleanly in media mode without breaking subsequent reads", async function () {
+        const lines = [];
+        for (let i = 0; i < 150; i++) {
+          lines.push(`15 ${790 - i * 4} Td (LINE ${i}) Tj`);
+        }
+        const data = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /CropBox [100 100 500 700]",
+          content: `BT /F1 10 Tf ${lines.join(" ")} ET`,
+        });
+        const loadingTask = getDocument({ data });
+        const pdfDoc = await loadingTask.promise;
+        const page = await pdfDoc.getPage(1);
+
+        const stream = page.streamTextContent({
+          textBox: "media",
+          applyActualText: true,
+        });
+        const reader = stream.getReader();
+        const firstChunk = await reader.read();
+        expect(firstChunk.done).toBeFalse();
+        await reader.cancel(new AbortException("aborted by test"));
+
+        const fullRes = await page.getTextContent({ textBox: "media" });
+        expect(mergeText(fullRes.items)).toContain("LINE 0");
+        await loadingTask.destroy();
+      });
+
+      it("preserves XFA getTextContent shortcut while validating textBox", async function () {
+        const loadingTask = getDocument(
+          buildGetDocumentParams("xfa_issue14315.pdf", { enableXfa: true })
+        );
+        const pdfDoc = await loadingTask.promise;
+        const page = await pdfDoc.getPage(1);
+        const [defaultRes, mediaRes] = await Promise.all([
+          page.getTextContent(),
+          page.getTextContent({ textBox: "media", applyActualText: true }),
+        ]);
+        expect(mediaRes.items.length).toEqual(defaultRes.items.length);
+        await expectAsync(
+          page.getTextContent({ textBox: "invalid" })
+        ).toBeRejectedWithError(TypeError);
+        await loadingTask.destroy();
+      });
+    });
   });
 });
