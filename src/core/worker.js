@@ -1123,6 +1123,7 @@ class WorkerMessageHandler {
           disableNormalization,
           textBox,
           applyActualText,
+          includeAnnotationText,
         },
         sink
       ) {
@@ -1142,6 +1143,7 @@ class WorkerMessageHandler {
               disableNormalization,
               textBox,
               applyActualText,
+              includeAnnotationText,
             })
             .then(
               () => {

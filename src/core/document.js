@@ -15,7 +15,9 @@
 /* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
 import {
+  AbortException,
   AnnotationEditorPrefix,
+  AnnotationFlag,
   assert,
   FormatError,
   info,
@@ -40,8 +42,11 @@ import {
   collectActions,
   getInheritableProperty,
   getNewAnnotationsMap,
+  IDENTITY_MATRIX,
   isWhiteSpace,
+  lookupMatrix,
   lookupNormalRect,
+  lookupRect,
   MissingDataException,
   normalizeCSSFontFamily,
   PDF_VERSION_REGEXP,
@@ -771,6 +776,7 @@ class Page {
     disableNormalization,
     textBox = "view",
     applyActualText = false,
+    includeAnnotationText = false,
     sink,
     intersector = null,
   }) {
@@ -795,18 +801,190 @@ class Page {
 
     const partialEvaluator = this._createPartialEvaluator(handler);
 
-    return partialEvaluator.getTextContent({
+    if (!includeAnnotationText) {
+      return partialEvaluator.getTextContent({
+        stream: contentStream,
+        task,
+        resources,
+        includeMarkedContent,
+        disableNormalization,
+        applyActualText,
+        sink,
+        viewBox,
+        lang,
+        intersector,
+      });
+    }
+
+    const seenStyles = new Set();
+    let hasEmittedText = false;
+    let lastItemHasEOL = true;
+    const createTrackingSink = (prependBoundaryEOL = false) => {
+      let needsBoundary = prependBoundaryEOL;
+      return {
+        get desiredSize() {
+          return sink.desiredSize;
+        },
+        get ready() {
+          return sink.ready;
+        },
+        enqueue(chunk, size) {
+          let firstTextIndex = -1;
+          for (let i = 0; i < chunk.items.length; i++) {
+            if (chunk.items[i].str !== undefined) {
+              if (firstTextIndex === -1) {
+                firstTextIndex = i;
+              }
+              hasEmittedText = true;
+              lastItemHasEOL = chunk.items[i].hasEOL === true;
+            }
+          }
+          if (needsBoundary && firstTextIndex !== -1) {
+            needsBoundary = false;
+            const firstText = chunk.items[firstTextIndex];
+            chunk.items.splice(firstTextIndex, 0, {
+              str: "",
+              dir: "ltr",
+              width: 0,
+              height: 0,
+              transform: firstText.transform ?? IDENTITY_MATRIX,
+              fontName: firstText.fontName ?? "",
+              hasEOL: true,
+            });
+            sink.enqueue(chunk, size + 1);
+            return;
+          }
+          sink.enqueue(chunk, size);
+        },
+      };
+    };
+
+    await partialEvaluator.getTextContent({
       stream: contentStream,
       task,
       resources,
       includeMarkedContent,
       disableNormalization,
       applyActualText,
-      sink,
+      sink: createTrackingSink(false),
+      seenStyles,
       viewBox,
       lang,
       intersector,
     });
+
+    const annots = await this.pdfManager.ensure(this, "annotations");
+    if (annots.length === 0) {
+      return undefined;
+    }
+
+    for (const annotRef of annots) {
+      task.ensureNotTerminated();
+      try {
+        const annotDict = await this.xref.fetchIfRefAsync(annotRef);
+        if (!(annotDict instanceof Dict)) {
+          continue;
+        }
+        await ObjectLoader.load(annotDict, ["F", "Rect", "AS"], this.xref);
+        const flags = annotDict.get("F");
+        if (
+          typeof flags === "number" &&
+          (flags & (AnnotationFlag.HIDDEN | AnnotationFlag.NOVIEW)) !== 0
+        ) {
+          continue;
+        }
+        const rect = lookupNormalRect(annotDict.getArray("Rect"), null);
+        if (!rect || rect[2] <= rect[0] || rect[3] <= rect[1]) {
+          continue;
+        }
+        const apDict = await annotDict.getAsync("AP");
+        if (!(apDict instanceof Dict)) {
+          continue;
+        }
+        const normalAp = await apDict.getAsync("N");
+        let appearance = null;
+        if (normalAp instanceof BaseStream) {
+          appearance = normalAp;
+        } else if (normalAp instanceof Dict) {
+          const as = annotDict.get("AS");
+          if (as instanceof Name) {
+            const stateAp = await normalAp.getAsync(as.name);
+            if (stateAp instanceof BaseStream) {
+              appearance = stateAp;
+            }
+          }
+        }
+        if (!appearance || !(appearance.dict instanceof Dict)) {
+          continue;
+        }
+        const appearanceDict = appearance.dict;
+        await ObjectLoader.load(appearanceDict, ["BBox", "Matrix"], this.xref);
+        const apResourcesRaw = await appearanceDict.getAsync("Resources");
+        let apResources = resources;
+        if (apResourcesRaw instanceof Dict) {
+          await ObjectLoader.load(
+            apResourcesRaw,
+            RESOURCES_KEYS_TEXT_CONTENT,
+            apResourcesRaw.xref
+          );
+          apResources = apResourcesRaw;
+        }
+        const bbox = lookupRect(appearanceDict.getArray("BBox"), [
+          0,
+          0,
+          rect[2] - rect[0],
+          rect[3] - rect[1],
+        ]);
+        const matrix = lookupMatrix(
+          appearanceDict.getArray("Matrix"),
+          IDENTITY_MATRIX
+        );
+        const minMax = [Infinity, Infinity, -Infinity, -Infinity];
+        Util.axialAlignedBoundingBox(bbox, matrix, minMax);
+        const [minX, minY, maxX, maxY] = minMax;
+        const transform =
+          minX === maxX || minY === maxY
+            ? [1, 0, 0, 1, rect[0], rect[1]]
+            : [
+                (rect[2] - rect[0]) / (maxX - minX),
+                0,
+                0,
+                (rect[3] - rect[1]) / (maxY - minY),
+                rect[0] - (minX * (rect[2] - rect[0])) / (maxX - minX),
+                rect[1] - (minY * (rect[3] - rect[1])) / (maxY - minY),
+              ];
+        const appearanceMatrix = Util.transform(transform, matrix);
+        const clonedAppearance = await this.pdfManager.ensure(
+          appearance,
+          "clone"
+        );
+        await partialEvaluator.getTextContent({
+          stream: clonedAppearance,
+          task,
+          resources: apResources,
+          includeMarkedContent,
+          disableNormalization,
+          applyActualText,
+          sink: createTrackingSink(hasEmittedText && !lastItemHasEOL),
+          seenStyles,
+          viewBox,
+          lang,
+          intersector,
+          initialTransform: appearanceMatrix,
+        });
+      } catch (reason) {
+        if (
+          reason instanceof AbortException ||
+          !this.evaluatorOptions.ignoreErrors
+        ) {
+          throw reason;
+        }
+        warn(
+          `extractTextContent - ignoring annotation appearance during "${task.name}" task: "${reason}".`
+        );
+      }
+    }
+    return undefined;
   }
 
   async getStructTree() {

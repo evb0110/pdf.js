@@ -10325,6 +10325,138 @@ small scripts as well as for`);
         await loadingTask.destroy();
       });
 
+      it("extracts visible/printable annotation appearances when includeAnnotationText is true", async function () {
+        const apStream = "BT /F1 12 Tf 10 15 Td (Author note) Tj ET";
+        const hiddenStream = "BT /F1 12 Tf 10 15 Td (Hidden note) Tj ET";
+        const noViewStream = "BT /F1 12 Tf 10 15 Td (NoView note) Tj ET";
+        const actualApStream =
+          "BT /F1 12 Tf 10 15 Td /Span << /ActualText (Actual stamp) >> BDC (Raw) Tj EMC ET";
+
+        // Printable Stamp annotation on an otherwise empty page.
+        const stampData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /Annots [6 0 R 8 0 R 10 0 R]",
+          content: "",
+          extraObjects: [
+            "6 0 obj\n<< /Type /Annot /Subtype /Stamp /F 4 /Rect [50 700 250 740] /AP << /N 7 0 R >> >>\nendobj\n",
+            `7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${apStream.length} >>\nstream\n${apStream}\nendstream\nendobj\n`,
+            "8 0 obj\n<< /Type /Annot /Subtype /Stamp /F 6 /Rect [50 640 250 680] /AP << /N 9 0 R >> >>\nendobj\n",
+            `9 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${hiddenStream.length} >>\nstream\n${hiddenStream}\nendstream\nendobj\n`,
+            "10 0 obj\n<< /Type /Annot /Subtype /Stamp /F 36 /Rect [50 580 250 620] /AP << /N 11 0 R >> >>\nendobj\n",
+            `11 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${noViewStream.length} >>\nstream\n${noViewStream}\nendstream\nendobj\n`,
+          ],
+        });
+        let loadingTask = getDocument({ data: stampData });
+        let pdfDoc = await loadingTask.promise;
+        let page = await pdfDoc.getPage(1);
+        const defaultStampRes = await page.getTextContent();
+        expect(mergeText(defaultStampRes.items)).toEqual("");
+        const annotStampRes = await page.getTextContent({
+          textBox: "media",
+          applyActualText: true,
+          includeAnnotationText: true,
+        });
+        expect(mergeText(annotStampRes.items)).toEqual("Author note");
+        await loadingTask.destroy();
+
+        // Text-widget annotation appearance on an otherwise empty page.
+        const widgetData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800] /Annots [6 0 R]",
+          content: "",
+          extraObjects: [
+            "6 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (NoteField) /V (Author note) /F 4 /Rect [50 700 250 740] /AP << /N 7 0 R >> >>\nendobj\n",
+            `7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${apStream.length} >>\nstream\n${apStream}\nendstream\nendobj\n`,
+          ],
+        });
+        loadingTask = getDocument({ data: widgetData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        expect(mergeText((await page.getTextContent()).items)).toEqual("");
+        const annotWidgetRes = await page.getTextContent({
+          textBox: "media",
+          applyActualText: true,
+          includeAnnotationText: true,
+        });
+        expect(mergeText(annotWidgetRes.items)).toEqual("Author note");
+        await loadingTask.destroy();
+
+        // Honors textBox (cropped-only vs MediaBox) and applyActualText.
+        const cropAnnotData = buildSyntheticPdf({
+          pageExtra:
+            "/MediaBox [0 0 600 800] /CropBox [100 100 500 700] /Annots [6 0 R 8 0 R]",
+          content: "BT /F1 12 Tf 150 500 Td (Page body) Tj ET",
+          extraObjects: [
+            "6 0 obj\n<< /Type /Annot /Subtype /Stamp /F 4 /Rect [10 740 90 780] /AS /On /AP << /N << /On 7 0 R >> >> >>\nendobj\n",
+            `7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${actualApStream.length} >>\nstream\n${actualApStream}\nendstream\nendobj\n`,
+            "8 0 obj\n<< /Type /Annot /Subtype /Stamp /F 4 /Rect [-300 -300 -100 -260] /AP << /N 9 0 R >> >>\nendobj\n",
+            `9 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${apStream.length} >>\nstream\n${apStream}\nendstream\nendobj\n`,
+          ],
+        });
+        loadingTask = getDocument({ data: cropAnnotData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const viewAnnotRes = await page.getTextContent({
+          textBox: "view",
+          applyActualText: true,
+          includeAnnotationText: true,
+        });
+        expect(mergeText(viewAnnotRes.items)).toEqual("Page body");
+        const mediaAnnotRes = await page.getTextContent({
+          textBox: "media",
+          applyActualText: true,
+          includeAnnotationText: true,
+        });
+        expect(mergeText(mediaAnnotRes.items)).toEqual(
+          "Page body\nActual stamp"
+        );
+        await loadingTask.destroy();
+      });
+
+      it("does not cache Form XObjects as empty after clipped or space-only placements", async function () {
+        // Off-page-then-on-page reused Form XObject.
+        const invoiceForm = "BT /F1 12 Tf 10 10 Td (Invoice) Tj ET";
+        const offThenOnData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          resourcesExtra: "/XObject << /Fm1 6 0 R >>",
+          content:
+            "q 1 0 0 1 -500 0 cm /Fm1 Do Q q 1 0 0 1 50 700 cm /Fm1 Do Q",
+          extraObjects: [
+            `6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 40] /Resources << /Font << /F1 5 0 R >> >> /Length ${invoiceForm.length} >>\nstream\n${invoiceForm}\nendstream\nendobj\n`,
+          ],
+        });
+        let loadingTask = getDocument({ data: offThenOnData });
+        let pdfDoc = await loadingTask.promise;
+        let page = await pdfDoc.getPage(1);
+        expect(mergeText((await page.getTextContent()).items)).toEqual(
+          "Invoice"
+        );
+        expect(
+          mergeText((await page.getTextContent({ textBox: "media" })).items)
+        ).toEqual("Invoice");
+        await loadingTask.destroy();
+
+        // Reused space-glyph Form XObject wrapped in /ActualText (Payment).
+        const spaceForm = "BT /F1 12 Tf 50 700 Td ( ) Tj ET";
+        const spaceActualTextData = buildSyntheticPdf({
+          pageExtra: "/MediaBox [0 0 600 800]",
+          resourcesExtra: "/XObject << /FmSpace 6 0 R >>",
+          content:
+            "/FmSpace Do /Span << /ActualText (Payment) >> BDC /FmSpace Do EMC",
+          extraObjects: [
+            `6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /Font << /F1 5 0 R >> >> /Length ${spaceForm.length} >>\nstream\n${spaceForm}\nendstream\nendobj\n`,
+          ],
+        });
+        loadingTask = getDocument({ data: spaceActualTextData });
+        pdfDoc = await loadingTask.promise;
+        page = await pdfDoc.getPage(1);
+        const paymentRes = await page.getTextContent({
+          textBox: "media",
+          applyActualText: true,
+        });
+        expect(mergeText(paymentRes.items)).toEqual("Payment");
+        expect(paymentRes.hasUnsupportedActualText).toBeUndefined();
+        await loadingTask.destroy();
+      });
+
       it("preserves XFA getTextContent shortcut while validating textBox", async function () {
         const loadingTask = getDocument(
           buildGetDocumentParams("xfa_issue14315.pdf", { enableXfa: true })

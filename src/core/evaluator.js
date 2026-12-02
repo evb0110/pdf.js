@@ -2411,6 +2411,8 @@ class PartialEvaluator {
     keepWhiteSpace = false,
     prevRefs = null,
     intersector = null,
+    initialTransform = null,
+    xObjectTextStats = null,
   }) {
     if (stream.isAsync) {
       const bytes = await stream.asyncGetBytes();
@@ -2435,7 +2437,11 @@ class PartialEvaluator {
     // even if the provided parameter is e.g. `null`.
     resources ||= Dict.empty;
     stateManager ||= new StateManager(new TextState());
+    if (initialTransform) {
+      stateManager.transform(initialTransform);
+    }
 
+    let hasSourceText = false;
     let markedContentLevel = 0;
     let textMarkedContentLevel = null;
     const actualTextStack = [];
@@ -3603,6 +3609,7 @@ class PartialEvaluator {
             }
             break;
           case OPS.showSpacedText:
+            hasSourceText = true;
             if (!stateManager.state.font) {
               self.ensureStateFont(stateManager.state);
               continue;
@@ -3641,6 +3648,7 @@ class PartialEvaluator {
             }
             break;
           case OPS.showText:
+            hasSourceText = true;
             if (!stateManager.state.font) {
               self.ensureStateFont(stateManager.state);
               continue;
@@ -3651,6 +3659,7 @@ class PartialEvaluator {
             });
             break;
           case OPS.nextLineShowText:
+            hasSourceText = true;
             if (!stateManager.state.font) {
               self.ensureStateFont(stateManager.state);
               continue;
@@ -3662,6 +3671,7 @@ class PartialEvaluator {
             });
             break;
           case OPS.nextLineSetSpacingShowText:
+            hasSourceText = true;
             if (!stateManager.state.font) {
               self.ensureStateFont(stateManager.state);
               continue;
@@ -3749,6 +3759,7 @@ class PartialEvaluator {
                 const activeScope = applyActualText
                   ? getActiveActualTextScope()
                   : null;
+                const childStats = { hasText: false };
 
                 self
                   .getTextContent({
@@ -3769,9 +3780,12 @@ class PartialEvaluator {
                     parentActualTextScope: activeScope,
                     keepWhiteSpace,
                     prevRefs: seenRefs,
+                    xObjectTextStats: childStats,
                   })
                   .then(function () {
-                    if (!sinkWrapper.enqueueInvoked && !activeScope) {
+                    if (childStats.hasText || sinkWrapper.enqueueInvoked) {
+                      hasSourceText = true;
+                    } else if (!activeScope) {
                       emptyXObjectCache.set(name, dict.objId, true);
                     }
                     resolveXObject();
@@ -3782,7 +3796,8 @@ class PartialEvaluator {
                 }
                 if (self.options.ignoreErrors) {
                   // Error(s) in the XObject -- allow text-extraction to
-                  // continue.
+                  // continue without falsely caching the Form as empty.
+                  hasSourceText = true;
                   warn(`getTextContent - ignoring XObject: "${reason}".`);
                   return;
                 }
@@ -3979,6 +3994,9 @@ class PartialEvaluator {
       flushTextContentItem();
       closePendingMarkedContentItems();
       enqueueChunk();
+      if (xObjectTextStats && hasSourceText) {
+        xObjectTextStats.hasText = true;
+      }
       resolve();
     }).catch(reason => {
       if (reason instanceof AbortException) {
@@ -3995,6 +4013,9 @@ class PartialEvaluator {
         flushTextContentItem();
         closePendingMarkedContentItems();
         enqueueChunk();
+        if (xObjectTextStats) {
+          xObjectTextStats.hasText = true;
+        }
         return;
       }
       throw reason;

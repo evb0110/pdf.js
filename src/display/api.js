@@ -1161,6 +1161,9 @@ class PDFDocumentProxy {
  *   `/ActualText` replacements (inline or named `/Properties` dictionaries)
  *   for this request only, emitting replacement text once per admitted span
  *   and suppressing covered glyph text. The default is `false`.
+ * @property {boolean} [includeAnnotationText] - When true, also extract text
+ *   from visible/printable annotation normal appearance streams (`/AP /N`),
+ *   honoring `textBox` and `applyActualText`. The default is `false`.
  */
 
 /**
@@ -1899,6 +1902,7 @@ class PDFPageProxy {
     disableNormalization = false,
     textBox = "view",
     applyActualText = false,
+    includeAnnotationText = false,
   } = {}) {
     if (textBox !== "view" && textBox !== "media") {
       throw new TypeError(
@@ -1916,6 +1920,7 @@ class PDFPageProxy {
         disableNormalization: disableNormalization === true,
         textBox,
         applyActualText: applyActualText === true,
+        includeAnnotationText: includeAnnotationText === true,
       },
       {
         highWaterMark: TEXT_CONTENT_CHUNK_SIZE,
