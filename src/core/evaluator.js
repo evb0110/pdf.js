@@ -3114,7 +3114,7 @@ class PartialEvaluator {
         ? getActiveActualTextScope()
         : null;
       if (activeActualText) {
-        const glyphs = font.charsToGlyphs(chars);
+        const glyphs = font.charsToGlyphs(chars, false);
         const scale = textState.fontMatrix[0] * textState.fontSize;
 
         for (let i = 0, ii = glyphs.length; i < ii; i++) {
@@ -3251,7 +3251,7 @@ class PartialEvaluator {
         return;
       }
 
-      const glyphs = font.charsToGlyphs(chars);
+      const glyphs = font.charsToGlyphs(chars, false);
       const scale = textState.fontMatrix[0] * textState.fontSize;
 
       for (let i = 0, ii = glyphs.length; i < ii; i++) {

@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
 import {
   assert,
@@ -3649,7 +3650,7 @@ class Font {
     return glyph;
   }
 
-  charsToGlyphs(chars) {
+  charsToGlyphs(chars, remember = true) {
     // If we translated this string before, just grab it from the cache.
     let glyphs = this.#charsCache.get(chars);
     if (glyphs) {
@@ -3682,8 +3683,10 @@ class Font {
       }
     }
 
-    // Enter the translated string into the cache.
-    this.#charsCache.set(chars, glyphs);
+    // Enter the translated string into the cache unless extraction opted out.
+    if (remember) {
+      this.#charsCache.set(chars, glyphs);
+    }
     return glyphs;
   }
 

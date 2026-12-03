@@ -22,3 +22,8 @@ PDFs open without offset truncation.
 EVB Viewer extends getTextContent() / streamTextContent() with request-scoped
 textBox ("view" | "media") and opt-in applyActualText semantic replacement
 without altering default viewer or concurrent extraction behavior.
+
+EVB Viewer adds an optional remember parameter to Font.charsToGlyphs() and
+disables whole-string cache insertion during PartialEvaluator.getTextContent()
+so dense text extraction stays within bounded heap limits without changing
+canvas rendering or glyph translation caches.
