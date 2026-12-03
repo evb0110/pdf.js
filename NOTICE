@@ -27,3 +27,7 @@ EVB Viewer adds an optional remember parameter to Font.charsToGlyphs() and
 disables whole-string cache insertion during PartialEvaluator.getTextContent()
 so dense text extraction stays within bounded heap limits without changing
 canvas rendering or glyph translation caches.
+
+EVB Viewer resolves named /Properties resources for MCID values during
+PartialEvaluator.getTextContent() beginMarkedContentProps handling so tagged
+marked-content IDs match inline property dictionaries.

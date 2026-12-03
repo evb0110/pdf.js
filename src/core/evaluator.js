@@ -2446,7 +2446,9 @@ class PartialEvaluator {
     let textMarkedContentLevel = null;
     const actualTextStack = [];
     let textActualTextLevel = null;
-    const ACTUAL_TEXT_NEEDS_ASYNC = Symbol("ACTUAL_TEXT_NEEDS_ASYNC");
+    const MARKED_CONTENT_PROPS_NEEDS_ASYNC = Symbol(
+      "MARKED_CONTENT_PROPS_NEEDS_ASYNC"
+    );
 
     function getActiveActualTextScope() {
       if (parentActualTextScope) {
@@ -2470,17 +2472,17 @@ class PartialEvaluator {
       };
     }
 
-    function resolveActualTextSync(propsArg) {
-      let propsDict = null;
+    function resolveMarkedContentPropsDictSync(propsArg) {
       if (propsArg instanceof Dict) {
-        propsDict = propsArg;
-      } else if (propsArg instanceof Name) {
+        return propsArg;
+      }
+      if (propsArg instanceof Name) {
         const propertiesRaw = resources.getRaw("Properties");
         if (propertiesRaw === undefined) {
           return null;
         }
         if (propertiesRaw instanceof Ref) {
-          return ACTUAL_TEXT_NEEDS_ASYNC;
+          return MARKED_CONTENT_PROPS_NEEDS_ASYNC;
         }
         if (!(propertiesRaw instanceof Dict)) {
           return null;
@@ -2490,30 +2492,21 @@ class PartialEvaluator {
           return null;
         }
         if (entryRaw instanceof Ref) {
-          return ACTUAL_TEXT_NEEDS_ASYNC;
+          return MARKED_CONTENT_PROPS_NEEDS_ASYNC;
         }
         if (!(entryRaw instanceof Dict)) {
           return null;
         }
-        propsDict = entryRaw;
-      } else {
-        return null;
+        return entryRaw;
       }
-      if (!propsDict.has("ActualText")) {
-        return null;
-      }
-      const rawActualText = propsDict.getRaw("ActualText");
-      if (rawActualText instanceof Ref) {
-        return ACTUAL_TEXT_NEEDS_ASYNC;
-      }
-      return decodeActualTextValue(rawActualText);
+      return null;
     }
 
-    async function resolveActualTextAsync(propsArg) {
-      let propsDict = null;
+    async function resolveMarkedContentPropsDictAsync(propsArg) {
       if (propsArg instanceof Dict) {
-        propsDict = propsArg;
-      } else if (propsArg instanceof Name) {
+        return propsArg;
+      }
+      if (propsArg instanceof Name) {
         const properties = await resources.getAsync("Properties");
         if (!(properties instanceof Dict)) {
           return null;
@@ -2522,15 +2515,60 @@ class PartialEvaluator {
         if (!(entry instanceof Dict)) {
           return null;
         }
-        propsDict = entry;
-      } else {
-        return null;
+        return entry;
       }
-      if (!propsDict.has("ActualText")) {
-        return null;
+      return null;
+    }
+
+    function resolveMarkedContentPropsSync(
+      propsArg,
+      needsMcid,
+      needsActualText
+    ) {
+      const propsDict = resolveMarkedContentPropsDictSync(propsArg);
+      if (propsDict === MARKED_CONTENT_PROPS_NEEDS_ASYNC) {
+        return MARKED_CONTENT_PROPS_NEEDS_ASYNC;
       }
-      const rawActualText = await propsDict.getAsync("ActualText");
-      return decodeActualTextValue(rawActualText);
+      if (!propsDict) {
+        return { mcid: null, actualText: null };
+      }
+      let mcid = null;
+      if (needsMcid && propsDict.has("MCID")) {
+        const rawMcid = propsDict.getRaw("MCID");
+        if (rawMcid instanceof Ref) {
+          return MARKED_CONTENT_PROPS_NEEDS_ASYNC;
+        }
+        mcid = rawMcid;
+      }
+      let actualText = null;
+      if (needsActualText && propsDict.has("ActualText")) {
+        const rawActualText = propsDict.getRaw("ActualText");
+        if (rawActualText instanceof Ref) {
+          return MARKED_CONTENT_PROPS_NEEDS_ASYNC;
+        }
+        actualText = decodeActualTextValue(rawActualText);
+      }
+      return { mcid, actualText };
+    }
+
+    async function resolveMarkedContentPropsAsync(
+      propsArg,
+      needsMcid,
+      needsActualText
+    ) {
+      const propsDict = await resolveMarkedContentPropsDictAsync(propsArg);
+      if (!propsDict) {
+        return { mcid: null, actualText: null };
+      }
+      const mcid =
+        needsMcid && propsDict.has("MCID")
+          ? await propsDict.getAsync("MCID")
+          : null;
+      const actualText =
+        needsActualText && propsDict.has("ActualText")
+          ? decodeActualTextValue(await propsDict.getAsync("ActualText"))
+          : null;
+      return { mcid, actualText };
     }
 
     const textContent = {
@@ -3884,7 +3922,10 @@ class PartialEvaluator {
           case OPS.beginMarkedContentProps: {
             const propsArg = args[1];
             const tagName = args[0] instanceof Name ? args[0].name : null;
-            const handleBeginMarkedContentProps = actualTextResolution => {
+            const needsMcid = includeMarkedContent;
+            const needsActualText =
+              applyActualText && !getActiveActualTextScope();
+            const handleBeginMarkedContentProps = resolution => {
               if (
                 !applyActualText ||
                 includeMarkedContent ||
@@ -3895,8 +3936,7 @@ class PartialEvaluator {
               if (includeMarkedContent) {
                 markedContentLevel++;
 
-                const mcid =
-                  propsArg instanceof Dict ? propsArg.get("MCID") : null;
+                const mcid = resolution?.mcid ?? null;
                 textContent.items.push({
                   type: "beginMarkedContentProps",
                   id: Number.isInteger(mcid)
@@ -3906,6 +3946,7 @@ class PartialEvaluator {
                 });
               }
               if (applyActualText) {
+                const actualTextResolution = resolution?.actualText ?? null;
                 if (getActiveActualTextScope()) {
                   actualTextStack.push(null);
                 } else if (actualTextResolution?.unsupported) {
@@ -3923,26 +3964,36 @@ class PartialEvaluator {
               }
             };
 
-            if (applyActualText && !getActiveActualTextScope()) {
-              const resolved = resolveActualTextSync(propsArg);
-              if (resolved === ACTUAL_TEXT_NEEDS_ASYNC) {
+            if (needsMcid || needsActualText) {
+              const resolved = resolveMarkedContentPropsSync(
+                propsArg,
+                needsMcid,
+                needsActualText
+              );
+              if (resolved === MARKED_CONTENT_PROPS_NEEDS_ASYNC) {
                 next(
-                  resolveActualTextAsync(propsArg).then(
-                    handleBeginMarkedContentProps,
-                    reason => {
-                      if (reason instanceof AbortException) {
-                        return;
-                      }
-                      if (self.options.ignoreErrors) {
-                        warn(
-                          `getTextContent - ignoring ActualText properties: "${reason}".`
-                        );
-                        handleBeginMarkedContentProps({ unsupported: true });
-                        return;
-                      }
-                      throw reason;
+                  resolveMarkedContentPropsAsync(
+                    propsArg,
+                    needsMcid,
+                    needsActualText
+                  ).then(handleBeginMarkedContentProps, reason => {
+                    if (reason instanceof AbortException) {
+                      return;
                     }
-                  )
+                    if (self.options.ignoreErrors) {
+                      warn(
+                        `getTextContent - ignoring marked content properties: "${reason}".`
+                      );
+                      handleBeginMarkedContentProps({
+                        mcid: null,
+                        actualText: needsActualText
+                          ? { unsupported: true }
+                          : null,
+                      });
+                      return;
+                    }
+                    throw reason;
+                  })
                 );
                 return;
               }
