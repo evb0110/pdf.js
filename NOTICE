@@ -31,3 +31,8 @@ canvas rendering or glyph translation caches.
 EVB Viewer resolves named /Properties resources for MCID values during
 PartialEvaluator.getTextContent() beginMarkedContentProps handling so tagged
 marked-content IDs match inline property dictionaries.
+
+EVB Viewer releases idle range-backed chunk data at PDFDocumentProxy.cleanup()
+while no worker task or background read runs, keeping the progressive prefix
+and cross-reference sections, and bounds the ObjectLoader whole-file fallback
+to files up to 32 MiB.

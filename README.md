@@ -33,6 +33,8 @@ with existing PDF.js consumers. This fork does not publish the package.
 | 16 | `src/core/worker.js` | Reject whole-document materialization for range sources and read ranges without `stream.bytes`. |
 | 17 | `src/display/api.js` | Add the `hiddenAnnotationIds` render parameter, which leaves the listed annotations' appearances out of the canvas inside PDF.js. |
 | 18 | `src/display/api.js`, `src/core/worker.js`, `src/core/document.js`, `src/core/annotation.js`, `src/display/canvas.js`, `src/pdf.js` | Compose immutable native FreeText appearances at source annotation slots, with isolated resource scopes, bounded consumer lifetime and preserved source wrappers. |
+| 19 | `src/core/worker.js`, `src/core/pdf_manager.js`, `src/core/chunked_stream.js`, `src/core/xref.js`, `src/core/evaluator.js`, `src/core/annotation.js` | Release idle range chunks at a manual cleanup with no running task or background read, keeping the progressive prefix and parsed XRef sections. Reload long-lived annotation appearances and widget fonts before reading them. |
+| 20 | `src/core/object_loader.js` | Skip an unreadable object in range-backed files above 32 MiB instead of loading the whole file. |
 
 For the committed 16-edit port, normalizing version metadata and generated
 formatting makes the modern and legacy display and worker bundles match the
@@ -50,6 +52,21 @@ the one-entry `ensureByte` cache after shared chunks are discarded.
 DataLoaded reports the full source extent for PDFs with bytes before `%PDF-`.
 Range readers keep pending reads open across intermediate transport chunks and
 close only after the final chunk.
+
+### Idle range data
+
+`PDFDocumentProxy.cleanup()` also releases the range chunks of a document
+opened with `disableAutoFetch`, unless a worker task, an image decode, a font
+translation or a range request is still running. The progressive prefix and
+the parsed XRef sections and trailers stay resident, so memory returns to its
+state after opening. Later operations fetch released chunks again through
+their existing `MissingDataException` boundaries. Parsed annotations keep their
+appearance streams, so annotation rendering and text extraction load those
+bytes again first, and generated widget appearances load their fonts.
+
+`ObjectLoader` no longer loads a whole range-backed file above 32 MiB when it
+meets an unreadable object. It skips that object and loads the rest of the
+graph. Smaller files keep the upstream fallback.
 
 ### Read-only native annotation appearances
 

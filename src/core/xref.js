@@ -35,6 +35,8 @@ import { ChunkedStream } from "./chunked_stream.js";
 import { CipherTransformFactory } from "./crypto.js";
 
 class XRef {
+  #backgroundReads = 0;
+
   #cacheMap = new Map();
 
   #entries = [];
@@ -50,6 +52,8 @@ class XRef {
   #persistentRefsCache = null;
 
   #xrefSectionOffsets = new Set();
+
+  #xrefSectionRanges = [];
 
   #xrefSectionsComplete = true;
 
@@ -1058,6 +1062,11 @@ class XRef {
         }
 
         this.#xrefSectionOffsets.add(startXRef);
+        // The parser has read past the trailer or XRef stream object here.
+        this.#xrefSectionRanges.push({
+          begin: startXRef + stream.start,
+          end: stream.pos,
+        });
 
         // Recursively get previous dictionary, if any
         obj = dict.get("Prev");
@@ -1085,6 +1094,31 @@ class XRef {
       return undefined;
     }
     throw new XRefParseException();
+  }
+
+  /**
+   * Tracks work that reads document data after the worker task that started
+   * it may have finished, such as image decoding and font translation.
+   * @param {Promise} promise - Settles when the work stops reading.
+   */
+  trackBackgroundRead(promise) {
+    this.#backgroundReads++;
+    const settled = () => {
+      this.#backgroundReads--;
+    };
+    promise.then(settled, settled);
+  }
+
+  get hasBackgroundReads() {
+    return this.#backgroundReads > 0;
+  }
+
+  /**
+   * The absolute byte ranges of the parsed XRef sections and trailers.
+   * @type {Array<{begin: number, end: number}>}
+   */
+  get sectionRanges() {
+    return this.#xrefSectionRanges;
   }
 
   countUpdatesAfter(offset) {

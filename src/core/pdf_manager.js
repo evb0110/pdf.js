@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
 import { CmykICCBasedCS, IccColorSpace } from "./icc_colorspace.js";
 import {
@@ -137,6 +138,16 @@ class BasePdfManager {
     return this.pdfDocument.cleanup(manuallyTriggered);
   }
 
+  /**
+   * Releases document data that later operations can load again. Only call
+   * this when no worker task is running; reads that outlive their task are
+   * tracked by `XRef.trackBackgroundRead`.
+   * @returns {number} The number of released bytes.
+   */
+  discardIdleData() {
+    return 0;
+  }
+
   async ensure(obj, prop, args) {
     unreachable("Abstract method `ensure` called");
   }
@@ -230,6 +241,16 @@ class NetworkPdfManager extends BasePdfManager {
 
   requestLoadedStream(noFetch = false) {
     return this.streamManager.requestAllChunks(noFetch);
+  }
+
+  discardIdleData() {
+    const { xref } = this.pdfDocument;
+    if (xref.hasBackgroundReads) {
+      return 0;
+    }
+    // Return to the state after opening: the progressive prefix and the
+    // parsed XRef sections and trailers stay resident.
+    return this.streamManager.discardIdleChunks(xref.sectionRanges);
   }
 
   sendProgressiveData(chunk) {

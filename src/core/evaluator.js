@@ -839,7 +839,7 @@ class PartialEvaluator {
       }
     }
 
-    PDFImage.buildImage({
+    const decodePromise = PDFImage.buildImage({
       xref: this.xref,
       res: resources,
       image,
@@ -871,6 +871,8 @@ class PartialEvaluator {
         }
         return this._sendImgData(objId, /* imgData = */ null, cacheGlobally);
       });
+    // The operator list can complete before the image is decoded.
+    this.xref.trackBackgroundRead(decodePromise);
 
     if (cacheKey) {
       const cacheData = { objId, fn, args, optionalContent, hasMask };
@@ -1374,6 +1376,8 @@ class PartialEvaluator {
     // Keep track of each font we translated so the caller can
     // load them asynchronously before calling display on a page.
     font.loadedName = `${this.idFactory.getDocId()}_${fontID}`;
+    // Translation continues when the task that requested the font ends.
+    this.xref.trackBackgroundRead(promise);
 
     this.translateFont(preEvaluatedFont)
       .then(async translatedFont => {

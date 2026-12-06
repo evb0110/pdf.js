@@ -1206,8 +1206,13 @@ class WorkerMessageHandler {
       });
     }
 
-    handler.on("Cleanup", function () {
-      return pdfManager.cleanup(/* manuallyTriggered = */ true);
+    handler.on("Cleanup", async function () {
+      await pdfManager.cleanup(/* manuallyTriggered = */ true);
+      // A running task may read data that it loaded earlier outside an
+      // `ensure` boundary, hence data is only released while none runs.
+      if (WorkerTasks.size === 0) {
+        pdfManager.discardIdleData();
+      }
     });
 
     handler.on("Terminate", async function () {

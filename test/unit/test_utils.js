@@ -157,6 +157,8 @@ class XRefMock {
     this.#newTemporaryRefNum = null;
   }
 
+  trackBackgroundRead(promise) {}
+
   countUpdatesAfter(offset) {
     return null;
   }

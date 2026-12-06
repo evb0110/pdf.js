@@ -1249,6 +1249,8 @@ class Annotation {
     if (resources) {
       await ObjectLoader.load(resources, keys, resources.xref);
     }
+    // Parsed annotations keep their appearance streams across cleanups.
+    await ObjectLoader.loadStream(appearance, appearance.dict.xref);
     return resources;
   }
 
@@ -2713,6 +2715,8 @@ class WidgetAnnotation extends Annotation {
   }
 
   static async _getFontData(evaluator, task, appearanceData, resources) {
+    // Field resources outlive cleanups, which may release their font data.
+    await ObjectLoader.load(resources, ["Font"], evaluator.xref);
     const operatorList = new OperatorList();
     const initialState = {
       font: null,

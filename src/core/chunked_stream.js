@@ -301,15 +301,50 @@ class ChunkedStream extends Stream {
 
   discardChunksBefore(position) {
     const firstChunk = Math.max(0, Math.floor(position / this.chunkSize));
+    this.#discardChunks(chunk => chunk < firstChunk);
+  }
+
+  /**
+   * Releases every chunk outside the progressive prefix and the given byte
+   * ranges. Callers must ensure that no reader still relies on chunk data
+   * loaded before this call; later reads fetch the released chunks again
+   * through `MissingDataException`.
+   * @param {Array<{begin: number, end: number}>} retainedRanges
+   * @returns {number} The number of released bytes.
+   */
+  discardChunksExcept(retainedRanges) {
+    const retainedChunks = new Set();
+    for (const { begin, end } of retainedRanges) {
+      const endChunk = Math.min(
+        Math.floor((Math.min(end, this.end) - 1) / this.chunkSize),
+        this.numChunks - 1
+      );
+      for (
+        let chunk = Math.max(0, Math.floor(begin / this.chunkSize));
+        chunk <= endChunk;
+        chunk++
+      ) {
+        retainedChunks.add(chunk);
+      }
+    }
+    return this.#discardChunks(chunk => !retainedChunks.has(chunk));
+  }
+
+  #discardChunks(shouldDiscard) {
+    // `ensureByte` and `ensureRange` trust every byte below
+    // `progressiveDataLength`, hence its chunks always stay.
     const progressiveChunkCount = Math.ceil(
       this.progressiveDataLength / this.chunkSize
     );
-    for (const chunk of this._storedChunks.keys()) {
-      if (chunk < firstChunk && chunk >= progressiveChunkCount) {
+    let releasedBytes = 0;
+    for (const [chunk, bytes] of this._storedChunks) {
+      if (chunk >= progressiveChunkCount && shouldDiscard(chunk)) {
         this._storedChunks.delete(chunk);
         this._loadedChunks.delete(chunk);
+        releasedBytes += bytes.byteLength;
       }
     }
+    return releasedBytes;
   }
 
   makeSubStream(start, length, dict = null) {
@@ -705,6 +740,25 @@ class ChunkedStreamManager {
       ),
       total: length,
     });
+  }
+
+  /**
+   * Releases idle chunk data outside the progressive prefix and the given
+   * byte ranges. Auto-fetching documents keep their data, and no chunk is
+   * released while a range request is pending, so every request resolves
+   * with all of its chunks loaded.
+   * @param {Array<{begin: number, end: number}>} retainedRanges
+   * @returns {number} The number of released bytes.
+   */
+  discardIdleChunks(retainedRanges) {
+    if (
+      !this.disableAutoFetch ||
+      this.#abortReason ||
+      this._requestsByChunk.size > 0
+    ) {
+      return 0;
+    }
+    return this.stream.discardChunksExcept(retainedRanges);
   }
 
   getBeginChunk(begin) {

@@ -12,11 +12,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/* EVB Viewer fork modification. See README.md and FORK_PROVENANCE.json. */
 
 import { Dict, Ref, RefSet } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
 import { MissingDataException } from "./core_utils.js";
 import { warn } from "../shared/util.js";
+
+// Larger range-backed files skip an unreadable object instead of loading the
+// whole file, which would keep every chunk resident until the next cleanup.
+const MAX_LOAD_ALL_BYTES = 32 * 1024 * 1024;
 
 function mayHaveChildren(value) {
   return (
@@ -96,9 +101,14 @@ class ObjectLoader {
           currentNode = this.xref.fetch(currentNode);
         } catch (ex) {
           if (!(ex instanceof MissingDataException)) {
+            const { manager } = this.xref.stream;
+            if (manager.length > MAX_LOAD_ALL_BYTES) {
+              warn(`ObjectLoader.#walk - skipping unreadable object: "${ex}".`);
+              continue;
+            }
             warn(`ObjectLoader.#walk - requesting all data: "${ex}".`);
 
-            await this.xref.stream.manager.requestAllChunks();
+            await manager.requestAllChunks();
             return;
           }
           nodesToRevisit.push(currentNode);
@@ -147,6 +157,22 @@ class ObjectLoader {
     // eslint-disable-next-line no-restricted-syntax
     const objLoader = new ObjectLoader(obj, keys, xref);
     await objLoader.load();
+  }
+
+  /**
+   * Loads the data of a stream that outlives a single operation, such as a
+   * parsed annotation appearance, since an idle cleanup may have released it.
+   */
+  static async loadStream(stream, xref) {
+    const ranges = [];
+    for (const baseStream of stream.getBaseStreams() ?? []) {
+      if (!baseStream.isDataLoaded) {
+        ranges.push({ begin: baseStream.start, end: baseStream.end });
+      }
+    }
+    if (ranges.length > 0) {
+      await xref.stream.manager.requestRanges(ranges);
+    }
   }
 }
 

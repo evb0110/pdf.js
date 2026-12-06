@@ -28,6 +28,7 @@ import { createImage } from "../../src/core/editor/pdf_images.js";
 import { FlateStream } from "../../src/core/flate_stream.js";
 import { MissingDataException } from "../../src/core/core_utils.js";
 import { NetworkPdfManager } from "../../src/core/pdf_manager.js";
+import { ObjectLoader } from "../../src/core/object_loader.js";
 import { PDFDataRangeTransport } from "../../src/display/api.js";
 import { PDFDataTransportStream } from "../../src/display/transport_stream.js";
 import { PredictorStream } from "../../src/core/predictor_stream.js";
@@ -371,6 +372,37 @@ describe("stream", function () {
       expect(() => clone.ensureByte(4)).toThrowError(MissingDataException);
     });
 
+    it("should keep the progressive prefix and retained ranges when discarding idle chunks", function () {
+      const stream = new ChunkedStream(24, 4, null);
+      stream.onReceiveProgressiveData(
+        new Uint8Array([0, 1, 2, 3, 4, 5]).buffer
+      );
+      for (const begin of [8, 12, 16, 20]) {
+        stream.onReceiveData(begin, new Uint8Array(4).fill(begin).buffer);
+      }
+
+      expect(stream.discardChunksExcept([{ begin: 17, end: 23 }])).toEqual(8);
+
+      // The partially received progressive chunk stays stored, but unloaded.
+      expect(stream.getMissingChunks()).toEqual([1, 2, 3]);
+      expect(stream.getByteRange(0, 6)).toEqual(
+        new Uint8Array([0, 1, 2, 3, 4, 5])
+      );
+      expect(stream.getByteRange(16, 24)).toEqual(
+        new Uint8Array([16, 16, 16, 16, 20, 20, 20, 20])
+      );
+      expect(() => stream.getByteRange(8, 12)).toThrowError(
+        MissingDataException
+      );
+      expect(() => stream.makeSubStream(12, 4).getBytes()).toThrowError(
+        MissingDataException
+      );
+
+      stream.onReceiveData(8, new Uint8Array(4).fill(8).buffer);
+      expect(stream.getByteRange(8, 12)).toEqual(new Uint8Array(4).fill(8));
+      expect(stream.getMissingChunks()).toEqual([1, 3]);
+    });
+
     it("should recover compressed objects after bounded xref recovery", async function () {
       const data = buildCrossReferenceStreamPdf();
       const { requestedRanges, stream, xref, trailer } =
@@ -562,6 +594,53 @@ describe("stream", function () {
     });
   });
 
+  describe("ObjectLoader", function () {
+    async function loadWithUnreadableObject(length) {
+      const fetched = [];
+      let requestedAllChunks = false;
+      const xref = {
+        stream: {
+          isDataLoaded: false,
+          manager: {
+            length,
+            requestAllChunks() {
+              requestedAllChunks = true;
+              return Promise.resolve();
+            },
+            requestRanges: () => Promise.resolve(),
+          },
+        },
+        fetch(ref) {
+          fetched.push(ref.toString());
+          if (ref.num === 1) {
+            throw new FormatError("Unreadable object.");
+          }
+          return new Dict();
+        },
+      };
+      const dict = new Dict();
+      dict.set("A", Ref.get(1, 0));
+      dict.set("B", Ref.get(2, 0));
+      // The walk visits the keys in reverse order.
+      await ObjectLoader.load(dict, ["B", "A"], xref);
+      return { fetched, requestedAllChunks };
+    }
+
+    it("should load all data of a small file after an unreadable object", async function () {
+      expect(await loadWithUnreadableObject(32 * 1024 * 1024)).toEqual({
+        fetched: ["1R"],
+        requestedAllChunks: true,
+      });
+    });
+
+    it("should skip an unreadable object of a large file", async function () {
+      expect(await loadWithUnreadableObject(32 * 1024 * 1024 + 1)).toEqual({
+        fetched: ["1R", "2R"],
+        requestedAllChunks: false,
+      });
+    });
+  });
+
   describe("ChunkedStreamManager", function () {
     it("rejects pending and subsequent range requests with the abort reason", async function () {
       const manager = new ChunkedStreamManager(
@@ -652,6 +731,78 @@ describe("stream", function () {
       await manager.requestRange(0, 8);
 
       expect(manager.stream.getByteRange(0, data.length)).toEqual(data);
+    });
+
+    it("should only discard idle chunks without pending range requests", async function () {
+      const data = Uint8Array.from({ length: 16 }, (_, i) => i);
+      let releaseRead = null;
+      const manager = new ChunkedStreamManager(
+        {
+          getRangeReader(begin, end) {
+            let done = false;
+            return {
+              async read() {
+                if (done) {
+                  return { value: undefined, done: true };
+                }
+                done = true;
+                if (begin === 12) {
+                  await new Promise(resolve => {
+                    releaseRead = resolve;
+                  });
+                }
+                return {
+                  value: toArrayBuffer(data.subarray(begin, end)),
+                  done: false,
+                };
+              },
+            };
+          },
+        },
+        {
+          length: data.length,
+          rangeChunkSize: 4,
+          disableAutoFetch: true,
+          msgHandler: { send() {} },
+        }
+      );
+      await manager.requestRange(0, 8);
+      const pending = manager.requestRange(12, 16);
+
+      expect(manager.discardIdleChunks([])).toEqual(0);
+      expect(manager.stream.getMissingChunks()).toEqual([2, 3]);
+
+      releaseRead();
+      await pending;
+      // Like a parsed annotation appearance, this stream outlives the discard.
+      const longLivedStream = manager.stream.makeSubStream(0, 8);
+      expect(manager.discardIdleChunks([{ begin: 12, end: 16 }])).toEqual(8);
+      expect(manager.stream.getMissingChunks()).toEqual([0, 1, 2]);
+      expect(() => longLivedStream.getBytes()).toThrowError(
+        MissingDataException
+      );
+
+      await ObjectLoader.loadStream(longLivedStream, {
+        stream: manager.stream,
+      });
+      longLivedStream.reset();
+      expect(longLivedStream.getBytes()).toEqual(data.subarray(0, 8));
+    });
+
+    it("should keep the chunks of auto-fetching documents", function () {
+      const manager = new ChunkedStreamManager(
+        {},
+        {
+          length: 8,
+          rangeChunkSize: 4,
+          disableAutoFetch: false,
+          msgHandler: null,
+        }
+      );
+      manager.stream.onReceiveData(4, new Uint8Array(4).buffer);
+
+      expect(manager.discardIdleChunks([])).toEqual(0);
+      expect(manager.stream.getMissingChunks()).toEqual([0]);
     });
 
     it("should cap grouped range requests at 8 MiB", function () {
