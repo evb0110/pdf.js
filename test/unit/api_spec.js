@@ -4374,6 +4374,40 @@ page 1 / 3`);
       }
     });
 
+    it("keeps rotated OCR lines with varying Tz in a single chunk", async function () {
+      const content = [
+        "q",
+        "1.0000602 -0.0021817517 0.0021817966 1.0000398 -69.53594 50.429417 cm",
+        "BT 3 Tr /F1 6.85 Tf",
+        "104.6 Tz 1 0 0 1 96.48 70.43 Tm (Herstellung: ) Tj",
+        "126.8 Tz 1 0 0 1 153.2 70.43 Tm (Druck ) Tj",
+        "110.0 Tz 1 0 0 1 182.2 70.43 Tm (Partner ) Tj",
+        "155.3 Tz 1 0 0 1 218.0 70.43 Tm (GmbH,) Tj",
+        "ET",
+        "Q",
+      ].join("\n");
+      const data = assemblePdf([
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 422 628] " +
+          "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
+        `5 0 obj\n<< /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj\n`,
+      ]);
+      const loadingTask = getDocument({ data });
+      try {
+        const pdfDoc = await loadingTask.promise;
+        const pdfPage = await pdfDoc.getPage(1);
+        const { items } = await pdfPage.getTextContent();
+        const nonEmpty = items.filter(item => item.str.trim().length > 0);
+        expect(nonEmpty.length).toEqual(1);
+        expect(nonEmpty[0].str).toEqual("Herstellung: Druck Partner GmbH,");
+        expect(nonEmpty[0].hasEOL).toBeFalse();
+      } finally {
+        await loadingTask.destroy();
+      }
+    });
+
     it("gets text content, with correct properties (issue 8276)", async function () {
       const loadingTask = getDocument(
         buildGetDocumentParams("issue8276_reduced.pdf")

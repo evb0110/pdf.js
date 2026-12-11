@@ -2874,11 +2874,21 @@ class PartialEvaluator {
     }
 
     function applyInverseRotation(x, y, matrix) {
-      const scale = Math.hypot(matrix[0], matrix[1]);
-      return [
-        (matrix[0] * x + matrix[1] * y) / scale,
-        (matrix[2] * x + matrix[3] * y) / scale,
-      ];
+      const [a, b, c, d] = matrix;
+      if (textState.font?.vertical) {
+        const scaleY = Math.hypot(c, d);
+        if (scaleY === 0) {
+          return [x, y];
+        }
+        const xSign = a * d - b * c < 0 ? -1 : 1;
+        return [(xSign * (d * x - c * y)) / scaleY, (c * x + d * y) / scaleY];
+      }
+      const scaleX = Math.hypot(a, b);
+      if (scaleX === 0) {
+        return [x, y];
+      }
+      const ySign = a * d - b * c < 0 ? -1 : 1;
+      return [(a * x + b * y) / scaleX, (ySign * (-b * x + a * y)) / scaleX];
     }
 
     function compareWithLastPosition(glyphWidth) {
